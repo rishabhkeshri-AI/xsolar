@@ -97,7 +97,7 @@ function Welcome() {
   const go = (m: Parameters<typeof setMode>[0]) => { setStep(1); setMode(m); if (m === 'eclipse') setPhaseTrueScale(true); };
   return (
     <div className="pointer-events-auto absolute inset-0 z-40 flex items-center justify-center bg-black/40 p-4">
-      <div className="w-full max-w-2xl rounded-2xl border border-white/10 bg-[#050a16]/90 backdrop-blur-xl shadow-2xl p-6 md:p-8">
+      <div className="w-full max-w-2xl max-h-[calc(100dvh-2rem)] overflow-y-auto custom-scroll rounded-2xl border border-white/10 bg-[#050a16]/90 backdrop-blur-xl shadow-2xl p-6 md:p-8">
         <div className="font-mono text-[10px] uppercase tracking-[0.3em] text-cyan-300/80">Welcome aboard</div>
         <h1 className="text-3xl md:text-4xl font-black tracking-wide text-white mt-1">X SOLAR <span className="text-white/40 font-light">Command Center</span></h1>
         <p className="text-white/70 mt-3 text-[14px] leading-relaxed">An interactive, physically-grounded 3D model of the Solar System for schools, colleges and researchers. Planets sit where they really are today (NASA/JPL orbital elements), the Sun boils with procedural convection, eclipses are computed from true shadow geometry, and every world has a dossier you can question.</p>
