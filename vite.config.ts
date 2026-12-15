@@ -10,6 +10,10 @@ const __dirname = path.dirname(__filename);
 
 // https://vite.dev/config/
 export default defineConfig({
+  // Relative base so the built site works both at a domain root
+  // (e.g. x-solar.github.io) and under a project subpath
+  // (e.g. rishabhkeshri-AI.github.io/xsolar/).
+  base: "./",
   plugins: [react(), tailwindcss(), viteSingleFile()],
   resolve: {
     alias: {
