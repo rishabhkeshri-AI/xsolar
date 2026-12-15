@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useStore, type Mode } from '../store';
 import { getBody, getPlanet, isPlanet, type PlanetData, type MoonData } from '../data/bodies';
 import { ask, SUGGESTIONS, type Answer } from '../lib/ask';
+import { askAdvanced, isAdvancedConfigured, type ChatMessage } from '../lib/advancedAsk';
 import { Section, Stat, Btn } from './common';
 import { usePhaseSim } from './hooks';
 import { PhaseInset } from '../scenes/MoonEarthScene';
@@ -9,19 +10,96 @@ import { subsolarLat, dayLength } from '../scenes/SeasonsScene';
 
 const fmt = (n: number, d = 0) => n.toLocaleString(undefined, { maximumFractionDigits: d });
 
+/** Minimal safe rich-text rendering for AI answers: escape HTML first, then
+ *  restore **bold** and [text](https://…) markdown links as real elements. */
+function richHtml(text: string) {
+  const esc = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return esc
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer" class="text-cyan-300 underline decoration-cyan-300/40 hover:text-cyan-200">$1</a>');
+}
+function RichText({ text }: { text: string }) {
+  return <div dangerouslySetInnerHTML={{ __html: richHtml(text) }} />;
+}
+
 function AskBox({ ctxId }: { ctxId: string | null }) {
   const [q, setQ] = useState(''); const [a, setA] = useState<Answer | null>(null);
+  const [engine, setEngine] = useState<'local' | 'advanced'>('local');
+  const [msgs, setMsgs] = useState<ChatMessage[]>([]);
+  const [busy, setBusy] = useState(false); const [aiError, setAiError] = useState<string | null>(null);
+  const [deep, setDeep] = useState(true); const [elapsed, setElapsed] = useState(0);
+  const scrollRef = useRef<HTMLDivElement>(null);
   const select = useStore(s => s.select); const focus = useStore(s => s.focus); const setMode = useStore(s => s.setMode); const setPhaseTrueScale = useStore(s => s.setPhaseTrueScale);
-  const submit = (text: string) => { setQ(text); setA(ask(text, ctxId)); };
+  const currentMode = useStore(s => s.mode);
+  useEffect(() => { scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' }); }, [msgs, busy, engine]);
+  useEffect(() => {
+    if (!busy) { setElapsed(0); return; }
+    const t = setInterval(() => setElapsed(s => s + 1), 1000);
+    return () => clearInterval(t);
+  }, [busy]);
+
+  const submitLocal = (text: string) => { setQ(text); setA(ask(text, ctxId)); };
+  const submitAdvanced = async (text: string) => {
+    const question = text.trim();
+    if (!question || busy) return;
+    setQ(''); setAiError(null);
+    const history = msgs;
+    setMsgs(m => [...m, { role: 'user', content: question }]);
+    setBusy(true);
+    try {
+      const answer = await askAdvanced(question, ctxId, currentMode, history, deep);
+      setMsgs(m => [...m, { role: 'assistant', content: answer.text, sources: answer.sources.length ? answer.sources : undefined, usedWeb: answer.usedWeb }]);
+    } catch (e) {
+      setAiError(e instanceof Error ? e.message : 'Advanced AI request failed. Please try again.');
+    } finally { setBusy(false); }
+  };
+  const submit = (text: string) => { if (engine === 'local') submitLocal(text); else void submitAdvanced(text); };
   const suggestions = useMemo(() => SUGGESTIONS.slice().sort(() => Math.random() - 0.5).slice(0, 4), [ctxId]); // eslint-disable-line react-hooks/exhaustive-deps
+  const advanced = engine === 'advanced';
   return (
-    <Section title="Ask X Solar">
+    <Section title={advanced ? 'Ask Advanced AI' : 'Ask X Solar'}>
+      {/* Engine switcher: built-in instant answers, or Advanced AI via OpenRouter (one owner key for all visitors) */}
+      <div className="flex rounded-xl border border-white/10 bg-white/[0.04] p-1 mb-2">
+        <button onClick={() => setEngine('local')} className={`flex-1 rounded-lg px-2 py-1.5 text-[12px] font-semibold transition ${!advanced ? 'bg-cyan-400/25 text-white border border-cyan-300/50' : 'text-white/55 hover:text-white border border-transparent'}`}>Ask X Solar</button>
+        <button onClick={() => setEngine('advanced')} className={`flex-1 rounded-lg px-2 py-1.5 text-[12px] font-semibold transition ${advanced ? 'bg-fuchsia-500/30 text-white border border-fuchsia-300/60' : 'text-white/55 hover:text-white border border-transparent'}`}>Ask Advanced AI</button>
+      </div>
+      {advanced && !isAdvancedConfigured() && (
+        <div className="mb-2 rounded-lg border border-amber-300/40 bg-amber-400/10 px-2.5 py-2 text-[11px] text-amber-100">Advanced AI is not configured on this deployment yet — the owner needs to add the OpenRouter key (see .env.example). The built-in “Ask X Solar” works now.</div>
+      )}
+      {advanced && (
+        <button onClick={() => setDeep(d => !d)} disabled={busy} className={`w-full flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 mb-2 text-left transition disabled:opacity-50 ${deep ? 'border-fuchsia-300/50 bg-fuchsia-500/15' : 'border-white/10 bg-white/[0.04] hover:bg-white/[0.08]'}`}>
+          <span className="text-[11px] text-white/85">🌐 <b>Deep research</b> <span className="text-white/50">— search the web first, then answer with sources</span></span>
+          <span className={`relative w-9 h-5 rounded-full transition-colors shrink-0 ${deep ? 'bg-fuchsia-400/80' : 'bg-white/15'}`}><span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white shadow transition-all ${deep ? 'left-[18px]' : 'left-0.5'}`} /></span>
+        </button>
+      )}
+      <div className="flex flex-wrap gap-1 mb-2">{suggestions.map(s => <button key={s} onClick={() => submit(s)} className="text-[10px] px-2 py-1 rounded-full bg-white/5 border border-white/10 text-white/60 hover:text-white hover:bg-white/10">{s}</button>)}</div>
+      {advanced && msgs.length > 0 && (
+        <div ref={scrollRef} className="max-h-64 overflow-y-auto custom-scroll space-y-2 mb-2 pr-1">
+          {msgs.map((m, i) => (
+            <div key={i} className={`rounded-xl px-3 py-2 text-[12px] leading-relaxed whitespace-pre-line ${m.role === 'user' ? 'ml-8 bg-fuchsia-500/20 border border-fuchsia-300/30 text-fuchsia-50' : 'mr-8 bg-white/[0.06] border border-white/10 text-white/85'}`}>
+              {m.role === 'assistant' ? <RichText text={m.content} /> : m.content}
+              {m.sources && m.sources.length > 0 && (
+                <div className="mt-2 pt-2 border-t border-white/10">
+                  <div className="font-mono text-[9px] uppercase tracking-widest text-fuchsia-300/80 mb-1">🌐 Web sources{m.usedWeb ? ' (deep research)' : ''}</div>
+                  {m.sources.slice(0, 6).map((s, j) => (
+                    <a key={j} href={s.url} target="_blank" rel="noopener noreferrer" className="block text-[11px] text-cyan-300/90 hover:text-cyan-200 underline decoration-cyan-300/30 truncate">{j + 1}. {s.title}</a>
+                  ))}
+                </div>
+              )}
+            </div>
+          ))}
+          {busy && <div className="mr-8 rounded-xl px-3 py-2 text-[12px] text-white/60 border border-white/10 bg-white/[0.04] animate-pulse">{deep ? `🌐 Deep research in progress — searching the web and reading sources… ${elapsed}s` : `Advanced AI is thinking… ${elapsed}s`}</div>}
+        </div>
+      )}
       <form onSubmit={e => { e.preventDefault(); submit(q); }} className="flex gap-1">
-        <input value={q} onChange={e => setQ(e.target.value)} placeholder={ctxId ? `Ask about ${getBody(ctxId)?.name ?? 'this'}…` : 'Ask a question…'} className="flex-1 min-w-0 rounded-lg bg-white/[0.06] border border-white/10 px-3 py-2 text-[13px] text-white placeholder:text-white/35 focus:outline-none focus:border-cyan-300/60" />
-        <button type="submit" className="rounded-lg bg-cyan-400/25 border border-cyan-300/50 px-3 text-[13px] text-white hover:bg-cyan-400/40">Ask</button>
+        <input value={q} onChange={e => setQ(e.target.value)} disabled={busy} placeholder={advanced ? 'Ask Advanced AI anything…' : ctxId ? `Ask about ${getBody(ctxId)?.name ?? 'this'}…` : 'Ask a question…'} className="flex-1 min-w-0 rounded-lg bg-white/[0.06] border border-white/10 px-3 py-2 text-[13px] text-white placeholder:text-white/35 focus:outline-none focus:border-fuchsia-300/60 disabled:opacity-50" />
+        <button type="submit" disabled={busy} className={`px-3 text-[13px] text-white border disabled:opacity-50 ${advanced ? 'rounded-lg bg-fuchsia-500/30 border-fuchsia-300/50 hover:bg-fuchsia-500/45' : 'rounded-lg bg-cyan-400/25 border border-cyan-300/50 hover:bg-cyan-400/40'}`}>{advanced ? (busy ? '…' : 'Ask AI') : 'Ask'}</button>
       </form>
-      <div className="flex flex-wrap gap-1 mt-2">{suggestions.map(s => <button key={s} onClick={() => submit(s)} className="text-[10px] px-2 py-1 rounded-full bg-white/5 border border-white/10 text-white/60 hover:text-white hover:bg-white/10">{s}</button>)}</div>
-      {a && (
+      {advanced && msgs.length > 0 && !busy && <button onClick={() => { setMsgs([]); setAiError(null); }} className="mt-1.5 text-[10px] text-white/40 hover:text-white">Clear Advanced AI chat</button>}
+      {advanced && aiError && (
+        <div className="mt-2 rounded-xl border border-rose-300/30 bg-rose-400/10 p-3 text-[12px] text-rose-100">{aiError}</div>
+      )}
+      {!advanced && a && (
         <div className="mt-3 rounded-xl border border-cyan-300/20 bg-cyan-400/[0.06] p-3">
           <div className="text-[13px] font-semibold text-cyan-100">{a.title}</div>
           <div className="text-[12px] text-white/80 leading-relaxed whitespace-pre-line mt-1">{a.text}</div>

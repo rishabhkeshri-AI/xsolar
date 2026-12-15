@@ -53,8 +53,11 @@ export default function App() {
         <SimClock />
         <Suspense fallback={null}>
           <Scene key={mode} />
-          <Effects />
         </Suspense>
+        {/* Kept outside Suspense: recreating the EffectComposer every time a
+            scene suspends for textures left the WebGL framebuffer black on
+            some GPUs after switching scenes. */}
+        <Effects />
       </Canvas>
       <div className="pointer-events-none absolute inset-0">
         <TopBar />

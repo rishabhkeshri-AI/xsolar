@@ -302,16 +302,20 @@ varying vec2 vUv; varying vec3 vPos;
 ${NOISE_GLSL}
 void main() {
   float ang = vUv.x * 6.28318;
-  float n = snoise(vec3(cos(ang) * 2.0, sin(ang) * 2.0, uTime * 0.25)) * 0.5 + 0.5;
-  float n2 = snoise(vec3(cos(ang) * 7.0, sin(ang) * 7.0, uTime * 0.5 + 3.0)) * 0.5 + 0.5;
+  // Clamp before pow(): snoise can return slightly outside [-1,1] on some
+  // GPUs, and pow(negative, 1.5) is NaN. One NaN pixel poisons the whole
+  // Bloom mipmap chain, turning the entire canvas black (flickering in/out
+  // as the noise values changed) — this was the Solar Wind black-screen bug.
+  float n = clamp(snoise(vec3(cos(ang) * 2.0, sin(ang) * 2.0, uTime * 0.25)) * 0.5 + 0.5, 0.0, 1.0);
+  float n2 = clamp(snoise(vec3(cos(ang) * 7.0, sin(ang) * 7.0, uTime * 0.5 + 3.0)) * 0.5 + 0.5, 0.0, 1.0);
   float curtain = pow(n, 1.5) * (0.6 + 0.6 * n2);
-  float v = vUv.y;
+  float v = clamp(vUv.y, 0.0, 1.0);
   float vert = smoothstep(0.0, 0.15, v) * pow(1.0 - v, 1.6);
   vec3 green = vec3(0.25, 1.0, 0.45);
   vec3 purple = vec3(0.7, 0.3, 1.0);
   vec3 col = mix(green, purple, smoothstep(0.35, 0.95, v));
-  float a = curtain * vert * uIntensity;
-  gl_FragColor = vec4(col * a * 2.2, a);
+  float a = clamp(curtain * vert * uIntensity, 0.0, 4.0);
+  gl_FragColor = vec4(max(col * a * 2.2, vec3(0.0)), a);
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
 }`;
@@ -348,6 +352,135 @@ void main() { vColor = aColor; vec4 mv = modelViewMatrix * vec4(position, 1.0); 
 export const STAR_FRAG = /* glsl */ `
 varying vec3 vColor;
 void main() { float d = length(gl_PointCoord - 0.5) * 2.0; float a = smoothstep(1.0, 0.2, d); gl_FragColor = vec4(vColor * a, a);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}`;
+
+// ---------- SOLAR WIND ----------
+// Fully GPU-driven plasma stream. Each particle follows a closed-form path so
+// there is no per-frame CPU respawn and therefore no popping / strobing.
+// The stream wraps over a fixed span and fades in/out at the wrap edges, so
+// particles never pop into or out of existence and the flow stays constant.
+export const WIND_VERT = /* glsl */ `
+uniform float uTime;
+uniform float uStorm;
+uniform float uSizeScale;
+uniform float uOpacity;
+
+attribute float aSeed;
+attribute float aSpeed;
+attribute float aSize;
+attribute float aType;
+
+varying vec3 vColor;
+varying float vAlpha;
+
+const float RE = 2.0;
+const float PI = 3.14159265;
+
+void main() {
+  float storm = uStorm;
+  float nose = mix(10.5, 7.5, storm) * RE;      // subsolar magnetopause stand-off
+  float bsNose = nose * 1.33;                    // bow shock stand-off
+  float speed = mix(15.0, 38.0, storm) * aSpeed; // scene units / second
+  float rho0 = length(position.yz);
+  vec3 p;
+
+  if (aType > 0.5) {
+    // ---- plasma precipitating along the cusps into the auroral ovals ----
+    float rate = 0.085 + 0.05 * aSpeed;
+    float prog = fract(uTime * rate + aSeed);    // 0..1 loop, smooth in/out
+    float side = aSeed < 0.5 ? 1.0 : -1.0;
+    float s1 = fract(aSeed * 13.7);
+    float s2 = fract(aSeed * 7.31);
+
+    vec3 start = vec3(nose + 9.0, side * (2.5 + 4.5 * s1), (s2 - 0.5) * 13.0);
+    vec3 mid   = vec3(nose * 0.5, side * (4.5 + 2.5 * s1), (s2 - 0.5) * 5.0);
+    vec3 cusp  = vec3(RE * 0.55, side * RE * 0.88, (s2 - 0.5) * 1.2);
+
+    float e = prog * prog * (3.0 - 2.0 * prog);
+    p = mix(mix(start, mid, e), mix(mid, cusp, e), e);
+
+    // helical descent into the oval
+    float sp = smoothstep(0.5, 1.0, prog);
+    float ang = sp * 11.0 + aSeed * 47.0;
+    float rad = RE * 0.55 * sp;
+    p.x += cos(ang) * rad;
+    p.z += sin(ang) * rad;
+
+    vColor = mix(vec3(0.32, 1.0, 0.62), vec3(0.55, 0.85, 1.0), s1);
+    vColor *= 0.85 + 0.9 * storm;
+    vAlpha = sin(prog * PI) * uOpacity * 0.95;
+  } else {
+    // ---- continuous solar wind stream ----
+    float travel = mod(position.x + 85.0 + uTime * speed, 170.0);
+    float x = 85.0 - travel;                     // +85 -> -85, never jumps
+
+    float tt = uTime * 0.55 + aSeed * 61.0;
+    float turb = sin(tt * 1.7 + position.z * 0.21) * 0.6
+               + sin(tt * 2.9 + position.y * 0.17 + 1.7) * 0.4;
+
+    vec2 dir = rho0 > 0.001 ? normalize(position.yz) : vec2(0.0, 1.0);
+    vec2 tang = vec2(-dir.y, dir.x);
+
+    float tail = smoothstep(-4.0, -70.0, x);
+
+    // Flow is excluded from the magnetosphere cavity and compressed into a
+    // bright sheath that drapes over the magnetopause and flares down-tail.
+    float gate = 1.0 - smoothstep(nose - 3.0, nose + 3.0, x);
+    float rObs = min(sqrt(max(nose - x, 0.0) * 14.0 * RE), 28.0);
+    float inside = (1.0 - smoothstep(rObs - 2.5, rObs + 2.5, rho0)) * gate;
+    float rho = rho0 + max(inside * (rObs + 1.4 - rho0), 0.0);
+
+    vec2 yz = dir * rho + tang * turb * (0.55 + 1.15 * storm) * (1.0 + 0.3 * tail);
+    yz *= 1.0 + tail * 0.18;
+
+    p = vec3(x, yz);
+
+    float dd = (rho - rObs) / 6.0;
+    float sheath = exp(-dd * dd) * gate;
+
+    vec3 cWind   = vec3(1.0, 0.9, 0.62);
+    vec3 cSheath = vec3(1.0, 0.62, 0.34);
+    vec3 cTail   = vec3(0.45, 0.65, 1.0);
+    vec3 col = mix(cWind, cSheath, clamp(sheath * 0.55 + inside * 0.35, 0.0, 1.0));
+    col = mix(col, cTail, tail * 0.7);
+    col *= 0.85 + 0.45 * storm;
+    vColor = col;
+
+    // fade at the wrap edges so particles never pop in or out
+    float edge = (1.0 - smoothstep(73.0, 85.0, x)) * smoothstep(-85.0, -73.0, x);
+    float gust = 0.7 + 0.3 * (0.5 + 0.5 * sin(uTime * 0.8 + aSeed * 6.283 + position.y * 0.06));
+    // particles compressed into the sheath pile up, so dim them to keep the
+    // boundary glowing instead of blowing out
+    vAlpha = edge * gust * uOpacity * mix(1.0, 0.4, inside);
+  }
+
+  vec4 mv = modelViewMatrix * vec4(p, 1.0);
+  gl_Position = projectionMatrix * mv;
+
+  float dist = max(-mv.z, 0.001);
+  float ps = aSize * uSizeScale * (260.0 / dist);
+  if (aType > 0.5) ps *= 1.5;
+  // clamp to at least ~2px: sub-pixel additive points alias into a strobe
+  gl_PointSize = clamp(ps, 2.0, 32.0);
+}`;
+
+export const WIND_FRAG = /* glsl */ `
+varying vec3 vColor;
+varying float vAlpha;
+
+void main() {
+  vec2 uv = gl_PointCoord - 0.5;
+  float r2 = dot(uv, uv);
+  if (r2 > 0.25) discard;
+
+  float core = smoothstep(0.25, 0.0, r2);
+  float halo = smoothstep(0.25, 0.05, r2);
+  float a = (core * 0.7 + halo * 0.5) * vAlpha;
+  vec3 col = vColor * (0.85 + 1.5 * core);
+
+  gl_FragColor = vec4(col, a);
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
 }`;

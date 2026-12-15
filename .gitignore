@@ -18,3 +18,5 @@ Thumbs.db
 # Local env
 .env
 .env.local
+# Production env holds secrets — set VITE_OPENROUTER_* in the Vercel dashboard instead
+.env.production

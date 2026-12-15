@@ -7,7 +7,7 @@ import { sim } from '../lib/sim';
 import { Sun } from '../three/Sun';
 import { BodyMesh, Clouds, Atmosphere } from '../three/Body';
 import { Starfield } from '../three/Environment';
-import { AURORA_VERT, AURORA_FRAG } from '../shaders';
+import { AURORA_VERT, AURORA_FRAG, WIND_VERT, WIND_FRAG } from '../shaders';
 
 const RE = 2; const DEG = Math.PI / 180;
 const SUN_POS = new THREE.Vector3(700, 0, 0);
@@ -42,60 +42,100 @@ function FieldLines({ storm }: { storm: boolean }) {
     }
     return out;
   }, [storm]);
+  // Energy pulses travel along each field line via an animated dash offset,
+  // so the magnetic field reads as a living, flowing structure.
+  const refs = useRef<(THREE.Object3D | null)[]>([]);
+  useFrame(() => {
+    const off = -sim.elapsed * 2.2;
+    const arr = refs.current;
+    for (let i = 0; i < arr.length; i++) {
+      const m = (arr[i] as unknown as { material?: { dashOffset: number } } | null)?.material;
+      if (m) m.dashOffset = off;
+    }
+  });
   return (
     <group>
-      {lines.map((pts, i) => <Line key={i} points={pts} color={storm ? '#ff9f6b' : '#5fd3ff'} lineWidth={1} transparent opacity={0.5} />)}
+      {lines.map((pts, i) => (
+        <Line
+          key={i}
+          ref={(el) => { refs.current[i] = el as unknown as THREE.Object3D | null; }}
+          points={pts}
+          color={storm ? '#ff9f6b' : '#5fd3ff'}
+          lineWidth={1}
+          transparent
+          opacity={0.55}
+          dashed
+          dashSize={4.5}
+          gapSize={0.9}
+        />
+      ))}
     </group>
   );
 }
 
-const N = 2600;
+const WIND_COUNT = 8000;
+const CUSP_SHARE = 0.09;
+
 function SolarWind({ storm }: { storm: boolean }) {
-  const geo = useRef<THREE.BufferGeometry>(null!);
-  const data = useMemo(() => {
-    const pos = new Float32Array(N * 3); const col = new Float32Array(N * 3); const speed = new Float32Array(N); const cusp = new Uint8Array(N);
-    for (let i = 0; i < N; i++) { respawn(i, pos, speed, cusp, true); }
-    return { pos, col, speed, cusp };
-  }, []);
-  function respawn(i: number, pos: Float32Array, speed: Float32Array, cusp: Uint8Array, init = false) {
-    const a = Math.random() * Math.PI * 2; const rr = Math.sqrt(Math.random()) * 42;
-    pos[i * 3] = init ? 70 - Math.random() * 130 : 70 + Math.random() * 20; pos[i * 3 + 1] = Math.sin(a) * rr; pos[i * 3 + 2] = Math.cos(a) * rr;
-    speed[i] = 14 + Math.random() * 6; cusp[i] = Math.random() < 0.07 ? 1 : 0;
-    if (cusp[i]) { pos[i * 3 + 1] = (Math.random() < 0.5 ? 1 : -1) * (1 + Math.random() * 6); const rz = (Math.random() - 0.5) * 8; pos[i * 3 + 2] = rz; }
-  }
-  useFrame((_, dt) => {
-    const d = Math.min(dt, 0.05); const { pos, col, speed, cusp } = data;
-    const nose = (storm ? 7.5 : 10.5) * RE; const mult = storm ? 2.4 : 1; const bsNose = nose * 1.33;
-    for (let i = 0; i < N; i++) {
-      let x = pos[i * 3], y = pos[i * 3 + 1], z = pos[i * 3 + 2]; const v = speed[i] * mult;
-      const rho = Math.hypot(y, z); const xmp = nose - (rho * rho) / (14 * RE); const xbs = bsNose - (rho * rho) / (20 * RE);
-      let r = 1, g = 0.93, b = 0.75;
-      if (cusp[i] && x < nose + 6 && rho < 7 * RE) {
-        const ty = Math.sign(y || 1) * RE * 0.95, tx = RE * 0.35; const dx = tx - x, dy = ty - y, dz = -z; const len = Math.hypot(dx, dy, dz);
-        x += (dx / len) * v * d * 0.75; y += (dy / len) * v * d * 0.75; z += (dz / len) * v * d * 0.75;
-        r = 0.4; g = 1; b = 0.6;
-        if (len < 0.5) respawn(i, pos, speed, cusp);
-      } else if (x < xmp + 1.2 && rho < 18 * RE) {
-        const push = v * d * 1.1; const nr = Math.max(rho, 0.01);
-        y += (y / nr) * push + (Math.random() - 0.5) * 0.1; z += (z / nr) * push + (Math.random() - 0.5) * 0.1; x -= v * d * 0.3;
-        r = 1; g = 0.7; b = 0.45;
-      } else {
-        x -= v * d; if (x < xbs && rho < 24 * RE) { y += (Math.random() - 0.5) * 0.25; z += (Math.random() - 0.5) * 0.25; r = 1; g = 0.82; b = 0.6; }
-      }
-      if (x < -75 || rho > 55) { respawn(i, pos, speed, cusp); } else { pos[i * 3] = x; pos[i * 3 + 1] = y; pos[i * 3 + 2] = z; }
-      col[i * 3] = r; col[i * 3 + 1] = g; col[i * 3 + 2] = b;
+  const dpr = useThree(s => s.viewport.dpr);
+
+  const mat = useMemo(() => new THREE.ShaderMaterial({
+    vertexShader: WIND_VERT,
+    fragmentShader: WIND_FRAG,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    uniforms: {
+      uTime: { value: 0 },
+      uStorm: { value: storm ? 1 : 0 },
+      uSizeScale: { value: 1 },
+      uOpacity: { value: 0.9 },
+    },
+  }), []);
+
+  const geom = useMemo(() => {
+    const n = WIND_COUNT;
+    const pos = new Float32Array(n * 3);
+    const seed = new Float32Array(n);
+    const speed = new Float32Array(n);
+    const size = new Float32Array(n);
+    const type = new Float32Array(n);
+    // deterministic layout: the stream is identical on every mount, so the
+    // first frame already looks exactly like the steady state
+    let s = 0x2f6e2b1;
+    const rand = () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; };
+    for (let i = 0; i < n; i++) {
+      const cusp = rand() < CUSP_SHARE;
+      const a = rand() * Math.PI * 2;
+      const rr = Math.sqrt(rand()) * 32;
+      pos[i * 3] = rand() * 170 - 85;
+      pos[i * 3 + 1] = Math.sin(a) * rr * 0.78;
+      pos[i * 3 + 2] = Math.cos(a) * rr;
+      seed[i] = rand();
+      speed[i] = 0.75 + rand() * 0.6;
+      size[i] = 0.28 + rand() * 0.42;
+      type[i] = cusp ? 1 : 0;
     }
-    geo.current.attributes.position.needsUpdate = true; geo.current.attributes.color.needsUpdate = true;
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setAttribute('aSeed', new THREE.BufferAttribute(seed, 1));
+    g.setAttribute('aSpeed', new THREE.BufferAttribute(speed, 1));
+    g.setAttribute('aSize', new THREE.BufferAttribute(size, 1));
+    g.setAttribute('aType', new THREE.BufferAttribute(type, 1));
+    return g;
+  }, []);
+
+  useEffect(() => () => { geom.dispose(); mat.dispose(); }, [geom, mat]);
+
+  useFrame((_, dt) => {
+    const u = mat.uniforms;
+    u.uTime.value = sim.elapsed;
+    const target = storm ? 1 : 0;
+    u.uStorm.value += (target - u.uStorm.value) * Math.min(1, dt * 2.2);
+    u.uSizeScale.value = dpr;
   });
-  return (
-    <points frustumCulled={false}>
-      <bufferGeometry ref={geo}>
-        <bufferAttribute attach="attributes-position" args={[data.pos, 3]} />
-        <bufferAttribute attach="attributes-color" args={[data.col, 3]} />
-      </bufferGeometry>
-      <pointsMaterial size={storm ? 0.42 : 0.3} vertexColors transparent opacity={0.85} sizeAttenuation depthWrite={false} blending={THREE.AdditiveBlending} />
-    </points>
-  );
+
+  return <points geometry={geom} material={mat} frustumCulled={false} renderOrder={1} />;
 }
 
 function Boundary({ nose, k, color, opacity, tail }: { nose: number; k: number; color: string; opacity: number; tail: boolean }) {
