@@ -1,0 +1,21 @@
+COPY-PASTE THESE INTO VERCEL
+==============================
+Vercel Dashboard -> project "xsolar" -> Settings -> Environment Variables
+Add each one separately, tick "Production", then Deployments -> Redeploy.
+
+Variable 1
+Name:  VITE_OPENROUTER_API_KEY
+Value: paste your NEW OpenRouter key here
+       (create one free at https://openrouter.ai/keys — the old key was revoked)
+
+Variable 2
+Name:  VITE_OPENROUTER_MODEL
+Value: openrouter/free
+
+After adding both variables:
+1. Deployments -> open the latest deployment -> Redeploy
+2. Settings -> Deployment Protection -> Production -> None
+   (otherwise visitors get a Vercel login page instead of your site)
+
+Never paste a real key into GitHub files — Vercel Environment
+Variables above are the only place it should live for the live site.
